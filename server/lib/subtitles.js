@@ -5,7 +5,8 @@
 // we generate them ourselves, locally, with whisper.cpp (free offline
 // speech-to-text that runs fine in Termux). No cloud services, no API keys;
 // the server does the work so subtitles appear for both viewers.
-const { spawn } = require('child_process');
+const cp = require('child_process');
+const { spawn } = cp;
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -49,6 +50,20 @@ function findWhisper() {
     return model ? { bin, model, englishOnly: /\.en[.-]/.test(path.basename(model)) } : null;
 }
 const subtitlesAvailable = () => !!findWhisper();
+
+// Different whisper.cpp builds support different flags; passing an unknown
+// flag makes whisper-cli exit immediately. Probe --help once and only use
+// what this build understands.
+const flagCache = new Map();
+function whisperSupports(bin, flag) {
+    if (!flagCache.has(bin)) {
+        let help = '';
+        try { help = cp.execFileSync(bin, ['--help'], { encoding: 'utf8', timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] }); }
+        catch (e) { help = String((e && e.stdout) || '') + String((e && e.stderr) || ''); }
+        flagCache.set(bin, help);
+    }
+    return flagCache.get(bin).includes(flag);
+}
 
 // Spawn with drained pipes (an undrained pipe deadlocked us before -- see
 // harden() in convert.js) and a cancel token: job.kill() SIGKILLs the child,
@@ -156,16 +171,32 @@ function isJunkCue(text) {
     if (/^[\u266a\u266b\s.*_~-]+$/.test(t)) return true;
     if (/^[\[(][^\])]{0,80}[\])]$/.test(t) &&
         /foreign|language|music|speak|sing|applaus|laugh|inaudible|unintelligible|silence|audio in/i.test(t)) return true;
+    // Classic whisper hallucinations: phrases learned from YouTube outros and
+    // fansub credits that surface during music/silence — never real dialogue.
+    if (/^(thanks?\s+(you\s+)?for\s+watching|please\s+(like\s+and\s+)?subscribe|don'?t\s+forget\s+to\s+subscribe|see\s+you\s+(in\s+the\s+)?next\s+(video|time)|subtitles?\s+by|translat(ed|ion)\s+by|captions?\s+by|amara\.org|www\.|copyright|all\s+rights\s+reserved)/i.test(t.replace(/[!.\u2026]+$/, ''))) return true;
+    // Translation leak: the cue is mostly CJK — whisper failed to translate
+    // this segment. An untranslated line is noise in an English track.
+    const cjk = (t.match(/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/g) || []).length;
+    if (cjk > 0 && cjk >= Math.floor(t.replace(/\s/g, '').length / 2)) return true;
     return false;
 }
 function stripJunkCues(vtt) {
     const blocks = vtt.replace(/\r/g, '').split(/\n\n+/);
     const kept = [blocks[0]];
+    let prevText = '', run = 0;
     for (let i = 1; i < blocks.length; i++) {
         const lines = blocks[i].split('\n');
         const ti = lines.findIndex((l) => l.includes('-->'));
         if (ti < 0) { kept.push(blocks[i]); continue; }
-        if (!isJunkCue(lines.slice(ti + 1).join(' '))) kept.push(blocks[i]);
+        const text = lines.slice(ti + 1).join(' ').trim();
+        if (isJunkCue(text)) continue;
+        // Repetition loop (whisper stuck during music): the same line over
+        // and over. Keep the first two, drop the rest of the run.
+        const norm = text.toLowerCase().replace(/\s+/g, ' ');
+        run = norm === prevText ? run + 1 : 1;
+        prevText = norm;
+        if (run > 2) continue;
+        kept.push(blocks[i]);
     }
     return kept.join('\n\n').trim() + '\n';
 }
@@ -194,7 +225,7 @@ function normTs(t) {
 
 // Generate subtitles for `input` (any video ffmpeg can read, including an HLS
 // playlist) into `outVtt`. Long-running and fully cancellable via `job`.
-async function generateSubs(input, outVtt, { duration = 0, onProgress, onSegment, job, window: win } = {}) {
+async function generateSubs(input, outVtt, { duration = 0, onProgress, onSegment, job, window: win, language, onLanguage } = {}) {
     const w = findWhisper();
     if (!w) { const e = new Error('whisper.cpp is not installed'); e.notInstalled = true; throw e; }
     const wav = outVtt + '.audio.wav';
@@ -216,22 +247,43 @@ async function generateSubs(input, outVtt, { duration = 0, onProgress, onSegment
         //    caller so subtitles can appear on screen WHILE generation runs.
         const threads = Math.max(2, Math.min(8, os.cpus().length));
         const translate = process.env.TOGETHER_SUBS_TRANSLATE !== '0';
-        // Decoding: pure greedy (-bo 1 -bs 1) is fastest but makes the
-        // translate task hallucinate "[foreign language]" placeholders, so
-        // translation keeps a small beam (-bs 2, still ~2x faster than the
-        // default 5). TOGETHER_SUBS_FAST=0 restores full-accuracy decoding.
+        // Decoding: the translate task (Japanese/Korean/... -> English) needs a
+        // real beam search — beam 2 produced the mistranslations users saw in
+        // anime. Beam 3 is the quality/speed sweet spot on phone CPUs;
+        // TOGETHER_SUBS_FAST=0 restores whisper's full default (beam 5).
+        // English-only transcription stays greedy (fast, accuracy unaffected).
         const fast = process.env.TOGETHER_SUBS_FAST !== '0';
-        const decode = !fast ? [] : (translate ? ['-bo', '2', '-bs', '2'] : ['-bo', '1', '-bs', '1']);
+        const decode = !fast ? [] : (translate ? ['-bo', '3', '-bs', '3'] : ['-bo', '1', '-bs', '1']);
+        // Anti-hallucination (music/SFX-heavy audio like anime):
+        //  -mc 64            bounded context -- keeps dialogue continuity but
+        //                    stops the model echoing itself into repetition
+        //                    loops during long music stretches;
+        //  --suppress-nst    never emit non-speech tokens;
+        //  -nth 0.6          skip windows whisper itself judges as non-speech.
+        // The last two are probed: older whisper.cpp builds reject them.
+        const guard = ['-mc', '64'];
+        if (whisperSupports(w.bin, '--suppress-nst')) guard.push('-sns');
+        if (whisperSupports(w.bin, '--no-speech-thold')) guard.push('-nth', '0.60');
+        // Language: pin it when the caller already knows (window N>1 of the
+        // same movie) -- per-window auto-detection misfires on windows that
+        // open with music or shouting, garbling the whole window.
+        const lang = language || process.env.TOGETHER_SUBS_LANG || 'auto';
+        let lastSeg = '', segRun = 0;
         await runChild(w.bin, ['-m', w.model, '-f', wav, '-ovtt', '-of', ofBase,
-            '-l', process.env.TOGETHER_SUBS_LANG || 'auto', ...(translate ? ['-tr'] : []),
-            ...decode,
+            '-l', lang, ...(translate ? ['-tr'] : []),
+            ...decode, ...guard,
             '-t', String(threads), '-pp'], {
             job,
             onLine: (line) => {
+                const det = line.match(/auto-detected language:\s*([a-z]{2,3})/i);
+                if (det && onLanguage) { try { onLanguage(det[1].toLowerCase()); } catch {} }
                 const seg = line.match(SEG);
                 if (seg && onSegment) {
                     const text = seg[3].trim();
-                    if (text && !isJunkCue(text)) onSegment({ start: shiftTs(normTs(seg[1]), off), end: shiftTs(normTs(seg[2]), off), text });
+                    const norm = text.toLowerCase().replace(/\s+/g, ' ');
+                    segRun = norm === lastSeg ? segRun + 1 : 1;
+                    lastSeg = norm;
+                    if (text && segRun <= 2 && !isJunkCue(text)) onSegment({ start: shiftTs(normTs(seg[1]), off), end: shiftTs(normTs(seg[2]), off), text });
                 }
                 if (!onProgress) return;
                 const pm = line.match(/progress\s*=\s*(\d+)%/);

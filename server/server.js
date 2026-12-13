@@ -12,7 +12,7 @@ const { subtitlesAvailable, extractEmbedded, extractEmbeddedPartial, generateSub
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const VERSION = '2.17.1-subtitle-quality';
+const VERSION = '2.18.0-ja-anime-subs';
 
 const app = express();
 const server = http.createServer(app);
@@ -390,7 +390,13 @@ function startLiveSubtitleChunks(s) {
         io.to(room).emit('player', { type: 'subs', url: subs + '?r=' + (++rev), target: url });
     };
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-    let processed = 0, winFails = 0;
+    let processed = 0, winFails = 0, movieLang = null;
+    const langNames = { ja: 'Japanese', ko: 'Korean', hi: 'Hindi', zh: 'Chinese', es: 'Spanish', fr: 'French', de: 'German', ta: 'Tamil', te: 'Telugu', ml: 'Malayalam', en: 'English' };
+    const onLanguage = (l) => {
+        if (movieLang || !l) return;
+        movieLang = l; // every later window transcribes with the language pinned
+        if (l !== 'en') io.to(room).emit('chat', { name: 'System', text: `Detected ${langNames[l] || l.toUpperCase()} audio in "${name}" — translating to English.` });
+    };
     (async () => {
         io.to(room).emit('subs', { state: 'start', name });
         io.to(room).emit('chat', { name: 'System', text: `Generating English subtitles for "${name}" chunk-by-chunk while it uploads…` + whisperModelNote() });
@@ -416,6 +422,7 @@ function startLiveSubtitleChunks(s) {
                         ok = await generateSubs(playlistFile, winVtt, {
                             window: { start, length: len },
                             onSegment: (cue) => cues.push(cue),
+                            language: movieLang, onLanguage,
                             job,
                         }).then(() => true).catch(() => false);
                     }).catch(() => {}).finally(res);
