@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v64 : uploads unthrottled — acks no longer wait for the encoder; playback trails the upload instead of braking it -->
+<!-- together-ui v65 : smooth live preview (540p fast encode + background full-quality swap) · normalized audio-language preference + picker tip -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1552,11 +1552,21 @@ b.hidden=false;
 const i=Math.max(0,hls.audioTrack|0);
 b.textContent='🗣 '+audioTrackLabel(ts[i],i);
 }
+// Files tag the same language differently (jpn vs ja, hin vs hi...).
+// Normalize to one code so a saved preference matches EVERY movie.
+const LANG_ALIAS={jpn:'ja',hin:'hi',eng:'en',kor:'ko',zho:'zh',chi:'zh',tam:'ta',tel:'te',mal:'ml',fra:'fr',fre:'fr',deu:'de',ger:'de',spa:'es',por:'pt',rus:'ru',ita:'it',ara:'ar',ben:'bn',mar:'mr',kan:'kn',guj:'gu',pan:'pa',urd:'ur',tha:'th',vie:'vi',ind:'id'};
+function normLang(l){const c=String(l||'').toLowerCase().split('-')[0];return LANG_ALIAS[c]||c;}
+let audioTipShown=false;
 function applyPreferredAudio(){
 try{
-const want=String(localStorage.getItem('together-audio-lang')||'').toLowerCase();
-if(!want||!hls||!hls.audioTracks||hls.audioTracks.length<2)return;
-const i=hls.audioTracks.findIndex((t)=>String(t.lang||'').toLowerCase().split('-')[0]===want);
+if(!hls||!hls.audioTracks||hls.audioTracks.length<2)return;
+const want=normLang(localStorage.getItem('together-audio-lang'));
+if(!want){
+// No saved choice yet: tell the viewer the picker exists (once).
+if(!audioTipShown){audioTipShown=true;sys('This movie has '+hls.audioTracks.length+' audio languages — tap ⋮ → 🗣 Audio to pick yours (e.g. Japanese). Your choice is remembered on this device for every movie.');}
+return;
+}
+const i=hls.audioTracks.findIndex((t)=>normLang(t.lang)===want);
 if(i>=0&&i!==hls.audioTrack)hls.audioTrack=i;
 }catch(e){}
 }
@@ -1566,7 +1576,7 @@ const n=hls.audioTracks.length;
 const i=((hls.audioTrack|0)+1)%n;
 hls.audioTrack=i;
 const t=hls.audioTracks[i];
-try{localStorage.setItem('together-audio-lang',String((t&&t.lang)||'').toLowerCase().split('-')[0])}catch(e){}
+try{localStorage.setItem('together-audio-lang',normLang(t&&t.lang))}catch(e){}
 refreshAudioBtn();
 toast('Audio: '+audioTrackLabel(t,i),'ok');
 };

@@ -268,8 +268,13 @@ function startStreamConvert(outDir, { copyV, copyA }) {
     const args = ['-y', '-i', 'pipe:0',
         '-map', '0:v:0', '-map', '0:a:0?',
         ...(copyV ? ['-c:v', 'copy']
+            // Watch-while-uploading re-encode must outrun playback on a phone
+            // CPU: 540p/crf24/ultrafast is ~2x faster than the old 720p and
+            // removes the "loads in bits" stutter. It is only a preview --
+            // the full-quality version converts in the background and swaps
+            // in seamlessly when ready.
             : ['-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency',
-               '-crf', '23', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:720']),
+               '-crf', '24', '-pix_fmt', 'yuv420p', '-vf', 'scale=-2:540']),
         ...(copyA ? ['-c:a', 'copy'] : ['-c:a', 'aac', '-b:a', '128k', '-ac', '2']),
         '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0',
         '-hls_playlist_type', 'event', '-hls_flags', 'independent_segments+temp_file',

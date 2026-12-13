@@ -12,7 +12,7 @@ const { subtitlesAvailable, extractEmbedded, extractEmbeddedPartial, generateSub
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const VERSION = '2.19.1-unthrottled-uploads';
+const VERSION = '2.20.0-smooth-live';
 
 const app = express();
 const server = http.createServer(app);
@@ -473,11 +473,15 @@ function upgradeToMultiAudio(s) {
     const job = { cancelled: false, kill: null };
     job.cancel = () => { job.cancelled = true; try { if (job.kill) job.kill(); } catch {} };
     trackJob(room, job);
-    io.to(room).emit('chat', { name: 'System', text: `"${name}" has several audio languages — preparing all of them in the background. Keep watching; it switches over by itself.` });
+    const why = s.multiAudio
+        ? `"${name}" has several audio languages — preparing all of them in the background. Keep watching; it switches over by itself.`
+        : `"${name}" is playing as a fast preview — the full-quality version is being prepared in the background and will switch over by itself.`;
+    io.to(room).emit('chat', { name: 'System', text: why });
     queue = queue
         .then(() => {
             if (job.cancelled) { const e = new Error('cancelled'); e.cancelled = true; throw e; }
-            return convert(tmp, outDir, (percent) => { if (!job.cancelled) io.to(room).emit('processing', { name: `${name} — all languages`, percent }); }, job);
+            const tag = s.multiAudio ? 'all languages' : 'full quality';
+            return convert(tmp, outDir, (percent) => { if (!job.cancelled) io.to(room).emit('processing', { name: `${name} — ${tag}`, percent }); }, job);
         })
         .then(({ hasSubs, playlist, audioTracks }) => {
             if (job.cancelled) { const e = new Error('cancelled'); e.cancelled = true; throw e; }
@@ -492,7 +496,9 @@ function upgradeToMultiAudio(s) {
             }
             roomState.set(room, { url, subs });
             io.to(room).emit('player', { type: 'load', url, subs, resume: true, replace: oldUrl });
-            io.to(room).emit('chat', { name: 'System', text: `All ${audioTracks} audio languages of "${name}" are ready 🗣 — each of you can pick your own under ⋮ → 🗣 Audio.` });
+            io.to(room).emit('chat', { name: 'System', text: audioTracks > 1
+                ? `All ${audioTracks} audio languages of "${name}" are ready 🗣 — each of you can pick your own under ⋮ → 🗣 Audio.`
+                : `Full quality of "${name}" is ready ✅ — switched over seamlessly.` });
             const chunkJob = s.subChunks;
             const finishUp = () => {
                 // Live transcription (writing into the old folder) is finished:
@@ -518,11 +524,11 @@ function upgradeToMultiAudio(s) {
         .catch((err) => {
             if (job.cancelled || err.cancelled) {
                 fs.rm(outDir, { recursive: true, force: true }, () => {});
-                io.to(room).emit('processing', { name: `${name} — all languages`, percent: -1 });
+                io.to(room).emit('processing', { name: `${name} — ${s.multiAudio ? 'all languages' : 'full quality'}`, percent: -1 });
                 return;
             }
-            io.to(room).emit('chat', { name: 'System', text: `Could not prepare the other audio languages (${err.message}). The default language keeps playing.` });
-            io.to(room).emit('processing', { name: `${name} — all languages`, percent: -1 });
+            io.to(room).emit('chat', { name: 'System', text: `Could not prepare the ${s.multiAudio ? 'other audio languages' : 'full-quality version'} (${err.message}). Playback continues as is.` });
+            io.to(room).emit('processing', { name: `${name} — ${s.multiAudio ? 'all languages' : 'full quality'}`, percent: -1 });
             fs.rm(outDir, { recursive: true, force: true }, () => {});
         })
         .finally(() => { untrackJob(room, job); fs.unlink(tmp, () => {}); });
@@ -704,6 +710,9 @@ async function tryStartLive(s, endOffset) {
     // Copy only 8-bit h264 — 10-bit/4:2:2 h264 copies fine but Android MSE
     // cannot decode it (broken-video icon). Anything else gets re-encoded.
     const copyV = v.codec_name === 'h264' && v.pix_fmt === 'yuv420p';
+    // Re-encoded live output is a fast 540p preview -- queue a background
+    // full-quality conversion that swaps in seamlessly after the upload.
+    if (!copyV) { s.upgradeQuality = true; s.keepTmp = true; }
     const copyA = !!a && a.codec_name === 'aac' && a.channels <= 2;
     s.mediaId = crypto.randomBytes(12).toString('hex');
     s.outDir = path.join(mediaDir, s.mediaId);
@@ -724,7 +733,7 @@ async function tryStartLive(s, endOffset) {
             announceLive(s);
             io.to(s.room).emit('player', { type: 'vod', url: `/media/${s.mediaId}/index.m3u8` });
             finishLiveSubtitles(s); // embedded subs or generate
-            if (s.multiAudio && s.tmp) upgradeToMultiAudio(s); // swap in all languages when ready
+            if ((s.multiAudio || s.upgradeQuality) && s.tmp) upgradeToMultiAudio(s); // all languages / full quality when ready
         } else if (!s.cancelled && s.finalized && s.tmp) {
             // Finalized but the live output is empty or broken (e.g. an MP4
             // whose index sits at the end of the file cannot stream through
