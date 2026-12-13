@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v62 : pause/play sync bulletproof — typed echo guard + paused-state heartbeat reconciliation -->
+<!-- together-ui v63 : parallel uploads — 4 chunk streams in flight, byte-offset protocol, live MB/s readout -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1849,7 +1849,10 @@ const MAX_UPLOAD_GB=15;
 // Upload in 8 MB slices so each request stays well under the Cloudflare tunnel's
 // ~100 MB body cap AND its ~100 s request window on slow mobile uplinks.
 // Small slices also mean less to re-send after a drop. Works on localhost too.
+// v63: FOUR slices travel in parallel — the old one-at-a-time protocol spent
+// most of its life waiting on tunnel round trips instead of sending bytes.
 const CHUNK_SIZE=8*1024*1024;
+const UPLOAD_STREAMS=4;
 function uploadFail(msg){
 uploadInProgress=false;
 $('upStatus').textContent=msg;toast(msg,'error');
@@ -1871,8 +1874,8 @@ xhr.ontimeout=()=>reject(new Error('Timeout'));
 xhr.send(body);
 });
 }
-async function queryNextChunk(uid){
-try{const j=await xhrSend('GET','/upload-status/'+room+'/'+uid,null);return Number(j&&j.next)||0;}catch(_){return null;}
+async function queryUploadStatus(uid){
+try{return await xhrSend('GET','/upload-status/'+room+'/'+uid,null);}catch(_){return null;}
 }
 $('upBtn').onclick=async()=>{
 if(!room)return;
@@ -1887,43 +1890,98 @@ $('progBar').style.width='0%';
 $('upStatus').textContent='Uploading 0%';
 const uid=Array.from(crypto.getRandomValues(new Uint8Array(12))).map(b=>b.toString(16).padStart(2,'0')).join('');
 const totalChunks=Math.max(1,Math.ceil(f.size/CHUNK_SIZE));
-let index=0,sent=0;
-try{
-while(index<totalChunks){
-const start=index*CHUNK_SIZE;
+// Parallel upload: a queue of chunk indexes drained by UPLOAD_STREAMS
+// workers. Each chunk carries its byte offset, so arrival order does not
+// matter; the server assembles them at their exact positions. Dropped
+// chunks are retried; the response that completes the file carries {id}.
+const queue=Array.from({length:totalChunks},(_,i)=>i);
+const acked=new Set();
+const inflight=new Map(); // index -> bytes transferred so far
+let done=false,failStreak=0,drainWait=0;
+const t0=Date.now();let lastT=t0,lastB=0,speedTxt='';
+const paint=()=>{
+if(done)return;
+let bytes=acked.size>=totalChunks?f.size:0;
+if(!bytes){for(const i of acked)bytes+=Math.min(CHUNK_SIZE,f.size-i*CHUNK_SIZE);for(const v of inflight.values())bytes+=v;}
+bytes=Math.min(bytes,f.size);
+const now=Date.now();
+if(now-lastT>2000){
+const mbps=((bytes-lastB)/((now-lastT)/1000))/(1024*1024);
+if(mbps>0.05)speedTxt=' • '+(mbps>=10?Math.round(mbps):mbps.toFixed(1))+' MB/s';
+lastT=now;lastB=bytes;
+}
+const pct=Math.min(100,Math.round((bytes/f.size)*100));
+$('progBar').style.width=pct+'%';
+$('upStatus').textContent='Uploading '+pct+'% ('+acked.size+'/'+totalChunks+')'+speedTxt;
+};
+const sendChunk=async(i)=>{
+const start=i*CHUNK_SIZE;
 const blob=f.slice(start,Math.min(start+CHUNK_SIZE,f.size));
 const fd=new FormData();
-fd.append('uid',uid);fd.append('index',String(index));
+fd.append('uid',uid);fd.append('index',String(i));
+fd.append('offset',String(start));
 fd.append('totalChunks',String(totalChunks));fd.append('totalSize',String(f.size));
 fd.append('name',f.name);fd.append('chunk',blob,'chunk');
-let res;
-try{
-res=await xhrSend('POST','/upload-chunk/'+room,fd,(e)=>{
+return xhrSend('POST','/upload-chunk/'+room,fd,(e)=>{
 if(!e.lengthComputable)return;
-const pct=Math.min(100,Math.round(((sent+e.loaded)/f.size)*100));
-$('progBar').style.width=pct+'%';
-$('upStatus').textContent='Uploading '+pct+'% ('+(index+1)+'/'+totalChunks+')';
+inflight.set(i,Math.min(e.loaded,blob.size));
+paint();
 });
-}catch(err){
-if(err.status===409||err.status===400||err.status===413||err.status===403)throw err;
-// Network hiccup: ask the server what it already has, then resume there.
-$('upStatus').textContent='Reconnecting…';
-await new Promise(r=>setTimeout(r,1500));
-const next=await queryNextChunk(uid);
-if(next===null)throw new Error('Connection lost. Check internet and upload again.');
-index=next;sent=index*CHUNK_SIZE;
-continue;
-}
-if(res&&res.id){
+};
+const finish=()=>{
+if(done)return;done=true;
 $('progBar').style.width='100%';
 $('upStatus').textContent='Converting on server...';
-return;
+};
+const worker=async()=>{
+while(!done){
+const i=queue.shift();
+if(i===undefined){
+// queue drained but others may still be flying or retrying
+if(!inflight.size&&acked.size>=totalChunks){
+// Every chunk is on the server but the {id} response got lost in
+// transit: the server finalizes anyway and announces via socket —
+// don't wait forever for a reply that already died.
+if(++drainWait>25){finish();}
+await new Promise(r=>setTimeout(r,400));
+if(done)return;
+continue;
 }
-index=(res&&typeof res.next==='number')?res.next:index+1;
-sent=Math.min(f.size,index*CHUNK_SIZE);
+drainWait=0;
+await new Promise(r=>setTimeout(r,400));
+continue;
 }
-$('upStatus').textContent='Converting on server...';
+try{
+const res=await sendChunk(i);
+inflight.delete(i);acked.add(i);failStreak=0;
+paint();
+if(res&&res.id){finish();return}
 }catch(err){
+inflight.delete(i);
+// Hard errors end the upload; anything else is retried.
+if(err&&(err.status===400||err.status===413||err.status===403||err.status===507))throw err;
+failStreak++;
+if(failStreak>18)throw new Error('Connection lost. Check internet and upload again.');
+if(failStreak===4)$('upStatus').textContent='Reconnecting…';
+await new Promise(r=>setTimeout(r,1000*Math.min(failStreak,5)));
+const st=await queryUploadStatus(uid);
+if(st&&typeof st.bytes==='number'){for(let k=0;k<Math.floor(st.bytes/CHUNK_SIZE);k++)acked.add(k);}
+if(!acked.has(i))queue.push(i);
+}
+}
+};
+try{
+// Chunk 0 goes alone first: it creates the server session (and starts
+// instant playback). Then the remaining chunks fan out in parallel.
+const first=await (async()=>{try{return await sendChunk(0)}catch(err){
+if(err&&(err.status===400||err.status===413||err.status===403||err.status===507))throw err;
+return null;}})();
+inflight.delete(0);
+if(first){acked.add(0);queue.shift();if(first.id){finish();return}}
+await Promise.all(Array.from({length:Math.min(UPLOAD_STREAMS,totalChunks)},()=>worker()));
+if(!done)$('upStatus').textContent='Converting on server...';
+}catch(err){
+done=true;
 uploadFail(err&&err.message?err.message:'Upload failed.');
 }
 };

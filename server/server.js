@@ -12,7 +12,7 @@ const { subtitlesAvailable, extractEmbedded, extractEmbeddedPartial, generateSub
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const VERSION = '2.18.0-ja-anime-subs';
+const VERSION = '2.19.0-parallel-uploads';
 
 const app = express();
 const server = http.createServer(app);
@@ -788,7 +788,7 @@ app.get('/upload-status/:room/:uid', (req, res) => {
     if (!room || !/^[a-f0-9]{24}$/.test(uid)) return res.status(400).json({ error: 'Bad request' });
     const s = uploadSessions.get(uid);
     if (!s || s.room !== room) return res.json({ next: 0 });
-    res.json({ next: s.next, total: s.totalChunks });
+    res.json({ next: s.next, total: s.totalChunks, bytes: s.contig || 0 });
 });
 
 app.post('/upload-chunk/:room', (req, res) => {
@@ -822,6 +822,7 @@ app.post('/upload-chunk/:room', (req, res) => {
             let fd;
             try { fd = fs.openSync(tmp, 'w'); } catch (e) { return res.status(500).json({ error: 'Cannot open temp file: ' + e.message }); }
             s = { fd, tmp, room, name, totalSize, totalChunks, next: 0, bytes: 0, last: Date.now(),
+                  ranges: [], contig: 0, fed: 0,
                   live: null, ff: null, mediaId: null, outDir: null, announced: false, chain: null, poller: null, finalized: false };
             uploadSessions.set(uid, s);
         }
@@ -832,37 +833,79 @@ app.post('/upload-chunk/:room', (req, res) => {
             uploadSessions.delete(uid);
             return res.status(409).json({ error: 'Upload metadata changed; start over', next: 0 });
         }
-        if (index !== s.next) return res.status(409).json({ error: 'Unexpected chunk', next: s.next });
-        if (s.bytes + req.file.buffer.length > s.totalSize) {
-            try { fs.closeSync(s.fd); } catch {}
-            fs.unlink(s.tmp, () => {});
-            uploadSessions.delete(uid);
-            return res.status(413).json({ error: 'More data than declared file size' });
+        // PARALLEL MODE: the v63 client sends an explicit byte offset with
+        // each chunk and keeps several requests in flight at once -- that is
+        // what makes uploads actually use a fast uplink (the old one-at-a-time
+        // protocol wasted most of the time waiting on tunnel round trips).
+        // Chunks may land in any order; each is written at its exact offset
+        // and a merged range list tracks what has arrived. ffmpeg (live
+        // playback) is only ever fed the CONTIGUOUS prefix, read back from
+        // the temp file, so out-of-order arrival never corrupts the stream.
+        const buf = req.file.buffer;
+        const parallel = b.offset !== undefined;
+        const offset = parallel ? Number(b.offset) : s.bytes;
+        if (parallel && (!Number.isInteger(offset) || offset < 0 || offset + buf.length > s.totalSize))
+            return res.status(400).json({ error: 'Bad chunk offset' });
+        if (!parallel) {
+            if (index !== s.next) return res.status(409).json({ error: 'Unexpected chunk', next: s.next });
+            if (s.bytes + buf.length > s.totalSize) {
+                try { fs.closeSync(s.fd); } catch {}
+                fs.unlink(s.tmp, () => {});
+                uploadSessions.delete(uid);
+                return res.status(413).json({ error: 'More data than declared file size' });
+            }
         }
-        try { fs.writeSync(s.fd, req.file.buffer); } catch (e) {
+        try { fs.writeSync(s.fd, buf, 0, buf.length, offset); } catch (e) {
             try { fs.closeSync(s.fd); } catch {}
             fs.unlink(s.tmp, () => {});
             uploadSessions.delete(uid);
             return res.status(500).json({ error: 'Disk write failed (storage full?): ' + e.message });
         }
-        const buf = req.file.buffer;
-        s.bytes += buf.length;
-        const endOffset = s.bytes;
-        s.next++;
-        const isFinal = s.next === s.totalChunks;
+        // merge [offset, offset+len) into the received ranges (idempotent:
+        // a duplicate retry of a chunk merges to a no-op)
+        s.ranges.push([offset, offset + buf.length]);
+        s.ranges.sort((a2, b2) => a2[0] - b2[0]);
+        const merged = [];
+        for (const r of s.ranges) {
+            const lastR = merged[merged.length - 1];
+            if (lastR && r[0] <= lastR[1]) lastR[1] = Math.max(lastR[1], r[1]);
+            else merged.push([r[0], r[1]]);
+        }
+        s.ranges = merged;
+        s.bytes = merged.reduce((t, r) => t + (r[1] - r[0]), 0);
+        s.contig = merged.length && merged[0][0] === 0 ? merged[0][1] : 0;
+        if (!parallel) s.next++;
+        // Exactly ONE request may finalize: the one whose merge completed the
+        // file (mark it synchronously -- parallel requests interleave).
+        const complete = s.contig === s.totalSize && s.bytes === s.totalSize;
+        const isFinal = parallel ? (complete && !s.finalizing) : (s.next === s.totalChunks);
+        if (isFinal) s.finalizing = true;
         // Serialize progressive-feed work so slices reach ffmpeg in order and
         // the probe's prefix never overlaps a later slice.
         s.chain = (s.chain || Promise.resolve()).then(async () => {
             if (s.cancelled) return;
             if (s.live === null) {
+                if (s.contig === 0) return; // nothing contiguous yet (first chunk still in flight)
                 // Keep trying as more of the file arrives (a partial container may
                 // not be readable yet). Give up after 8 attempts -> convert at end.
                 s.probeAttempts = (s.probeAttempts || 0) + 1;
                 if (s.probeAttempts > 8) s.live = false;
-                else await tryStartLive(s, endOffset);
+                else { const end = s.contig; await tryStartLive(s, end); s.fed = end; }
             } else if (s.live && s.ff) {
-                const ok = await feedStdin(s.ff, buf);
-                if (!ok) { s.live = false; stopLive(s); } // upload continues; convert at the end
+                // Feed the newly-contiguous part of the file (never raw bufs:
+                // in parallel mode they arrive out of order).
+                while (s.fed < s.contig && s.live && s.ff) {
+                    const len = Math.min(s.contig - s.fed, 16 * 1024 ** 2);
+                    let piece;
+                    try {
+                        const rfd = fs.openSync(s.tmp, 'r');
+                        try { piece = Buffer.allocUnsafe(len); fs.readSync(rfd, piece, 0, len, s.fed); }
+                        finally { fs.closeSync(rfd); }
+                    } catch { s.live = false; stopLive(s); break; }
+                    const ok = await feedStdin(s.ff, piece);
+                    if (!ok) { s.live = false; stopLive(s); break; } // upload continues; convert at the end
+                    s.fed += len;
+                }
             }
         }).catch(() => { s.live = false; });
         s.chain.then(async () => {
@@ -870,7 +913,7 @@ app.post('/upload-chunk/:room', (req, res) => {
             if (!isFinal) return res.json({ ok: true, next: s.next, live: !!s.announced });
             try { fs.closeSync(s.fd); } catch {}
             uploadSessions.delete(uid);
-            if (s.bytes !== s.totalSize) {
+            if (s.bytes !== s.totalSize || s.contig !== s.totalSize) {
                 stopLive(s);
                 fs.unlink(s.tmp, () => {});
                 return res.status(400).json({ error: 'Size mismatch after final chunk' });
