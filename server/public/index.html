@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v63 : parallel uploads — 4 chunk streams in flight, byte-offset protocol, live MB/s readout -->
+<!-- together-ui v64 : uploads unthrottled — acks no longer wait for the encoder; playback trails the upload instead of braking it -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1955,7 +1955,7 @@ try{
 const res=await sendChunk(i);
 inflight.delete(i);acked.add(i);failStreak=0;
 paint();
-if(res&&res.id){finish();return}
+if(res&&(res.id||res.done)){finish();return}
 }catch(err){
 inflight.delete(i);
 // Hard errors end the upload; anything else is retried.
@@ -1977,7 +1977,7 @@ const first=await (async()=>{try{return await sendChunk(0)}catch(err){
 if(err&&(err.status===400||err.status===413||err.status===403||err.status===507))throw err;
 return null;}})();
 inflight.delete(0);
-if(first){acked.add(0);queue.shift();if(first.id){finish();return}}
+if(first){acked.add(0);queue.shift();if(first.id||first.done){finish();return}}
 await Promise.all(Array.from({length:Math.min(UPLOAD_STREAMS,totalChunks)},()=>worker()));
 if(!done)$('upStatus').textContent='Converting on server...';
 }catch(err){

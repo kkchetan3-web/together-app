@@ -12,7 +12,7 @@ const { subtitlesAvailable, extractEmbedded, extractEmbeddedPartial, generateSub
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
-const VERSION = '2.19.0-parallel-uploads';
+const VERSION = '2.19.1-unthrottled-uploads';
 
 const app = express();
 const server = http.createServer(app);
@@ -750,15 +750,20 @@ async function tryStartLive(s, endOffset) {
     // Feed everything received so far, in order, before later slices.
     // Read only the bytes received so far, not the whole temp file: it can
     // already be larger, and slurping hundreds of MB would OOM a phone.
-    let prefix;
-    try {
-        const rfd = fs.openSync(s.tmp, 'r');
-        try { prefix = Buffer.allocUnsafe(endOffset); fs.readSync(rfd, prefix, 0, endOffset, 0); }
-        finally { fs.closeSync(rfd); }
-    } catch { s.live = false; stopLive(s); return; }
-    if (s.cancelled) { stopLive(s); return; }
-    const ok = await feedStdin(ff, prefix);
-    if (!ok) { s.live = false; stopLive(s); }
+    let at = 0;
+    while (at < endOffset) {
+        if (s.cancelled) { stopLive(s); return; }
+        const len = Math.min(endOffset - at, 16 * 1024 ** 2);
+        let piece;
+        try {
+            const rfd = fs.openSync(s.tmp, 'r');
+            try { piece = Buffer.allocUnsafe(len); fs.readSync(rfd, piece, 0, len, at); }
+            finally { fs.closeSync(rfd); }
+        } catch { s.live = false; stopLive(s); return; }
+        const ok = await feedStdin(ff, piece);
+        if (!ok) { s.live = false; stopLive(s); return; }
+        at += len;
+    }
 }
 
 function stopLive(s) {
@@ -787,12 +792,12 @@ app.get('/upload-status/:room/:uid', (req, res) => {
     const uid = String(req.params.uid || '');
     if (!room || !/^[a-f0-9]{24}$/.test(uid)) return res.status(400).json({ error: 'Bad request' });
     const s = uploadSessions.get(uid);
-    if (!s || s.room !== room) return res.json({ next: 0 });
+    if (!s || s.room !== room) return res.json({ next: 0, bytes: 0 });
     res.json({ next: s.next, total: s.totalChunks, bytes: s.contig || 0 });
 });
 
 app.post('/upload-chunk/:room', (req, res) => {
-    chunkUpload.single('chunk')(req, res, (err) => {
+    chunkUpload.single('chunk')(req, res, async (err) => {
         if (err) return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ error: 'Chunk rejected: ' + err.message });
         const room = normalizeRoom(req.params.room);
         if (!room || !rooms.has(room)) return res.status(403).json({ error: 'Room not found' });
@@ -908,22 +913,34 @@ app.post('/upload-chunk/:room', (req, res) => {
                 }
             }
         }).catch(() => { s.live = false; });
-        s.chain.then(async () => {
-            if (s.cancelled) return res.status(409).json({ error: 'Upload was cancelled', next: 0 });
-            if (!isFinal) return res.json({ ok: true, next: s.next, live: !!s.announced });
+        // UPLOAD-SPEED CRITICAL: the ack must NOT wait for the feeder chain.
+        // When live playback re-encodes (ffmpeg stdin backpressure), waiting
+        // here capped the whole upload at the phone's ENCODE speed (~1 MB/s)
+        // -- the uploader saw <1 MB/s on a 30 MB/s line. The chunk is already
+        // safely on disk, so ack now; ffmpeg reads from the file at its own
+        // pace and playback simply trails the upload instead of braking it.
+        if (s.cancelled) return res.status(409).json({ error: 'Upload was cancelled', next: 0 });
+        if (!isFinal) return res.json({ ok: true, next: s.next, live: !!s.announced });
+        // FINAL chunk: every byte is on disk. Wrap-up is queued BEHIND the
+        // feeder (stdin.end only after the backlog drains) while the response
+        // returns immediately -- with a short grace so small/fast files still
+        // answer with their media id like before.
+        uploadSessions.delete(uid);
+        if (s.bytes !== s.totalSize || s.contig !== s.totalSize) {
+            stopLive(s);
             try { fs.closeSync(s.fd); } catch {}
-            uploadSessions.delete(uid);
-            if (s.bytes !== s.totalSize || s.contig !== s.totalSize) {
-                stopLive(s);
-                fs.unlink(s.tmp, () => {});
-                return res.status(400).json({ error: 'Size mismatch after final chunk' });
-            }
-            s.finalized = true;
+            fs.unlink(s.tmp, () => {});
+            return res.status(400).json({ error: 'Size mismatch after final chunk' });
+        }
+        s.finalized = true;
+        s.chain = s.chain.then(async () => {
+            try { fs.closeSync(s.fd); } catch {}
+            if (s.cancelled) return;
             if (s.live && s.ff) {
                 // Finish the stream we have already been playing. The session
-                // leaves uploadSessions here, but ffmpeg may keep encoding the
-                // tail for a while -- register a job so /delete can still
-                // reach it (otherwise the file came back after deletion).
+                // left uploadSessions, but ffmpeg may keep encoding the tail
+                // for a while -- register a job so /delete can still reach it
+                // (otherwise the file came back after deletion).
                 announceLive(s); // poller keeps trying until segments exist
                 const tail = s.ff;
                 const job = { cancel: () => {
@@ -938,12 +955,14 @@ app.post('/upload-chunk/:room', (req, res) => {
                 // NOTE: s.tmp is kept until ffmpeg closes -- finishLiveSubtitles
                 // checks it for an embedded subtitle track, then removes it.
                 trackMedia(room, s.mediaId);
-                return res.json({ id: s.mediaId, live: true });
+            } else {
+                stopLive(s);
+                if (s.outDir) fs.rm(s.outDir, { recursive: true, force: true }, () => {});
+                if (s.tmp) startProcessing(room, s.tmp, s.name); // owns (and removes) the file
             }
-            stopLive(s);
-            if (s.outDir) fs.rm(s.outDir, { recursive: true, force: true }, () => {});
-            return res.json({ id: startProcessing(room, s.tmp, s.name) });
-        }).catch((e) => res.status(500).json({ error: 'Upload failed: ' + e.message }));
+        }).catch(() => {});
+        await Promise.race([s.chain, new Promise((r) => setTimeout(r, 3000))]);
+        return res.json({ ok: true, done: true, id: s.mediaId || undefined, live: !!(s.mediaId && s.live) });
     });
 });
 
