@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v65 : smooth live preview (540p fast encode + background full-quality swap) · normalized audio-language preference + picker tip -->
+<!-- together-ui v66 : reliable invite dialog and clipboard fallback -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1521,17 +1521,45 @@ setBusy(false);
 });
 });
 
-$('copy').onclick=async()=>{
-let base=location.origin;
-if(/localhost|127\.0\.0\.1/.test(base)){
-try{base=(await(await fetch('/link')).text()).trim()}catch{base=''}
-if(!base)base=(prompt('Paste your public https link:')||'').trim().replace(/\/$/,'');
-if(!base)return;
+// Always display a selectable link, even when clipboard access is unavailable
+// (common in Android WebViews and on non-HTTPS local addresses).
+function showInvite(link){
+const old=document.getElementById('inviteDialog');if(old)old.remove();
+const overlay=document.createElement('div');overlay.id='inviteDialog';
+overlay.setAttribute('role','dialog');overlay.setAttribute('aria-modal','true');overlay.setAttribute('aria-label','Invite link');
+overlay.style.cssText='position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.7);display:flex;align-items:center;justify-content:center;padding:20px';
+const box=document.createElement('div');box.style.cssText='background:#292238;color:white;border:1px solid #a78bfa;border-radius:16px;padding:20px;width:min(100%,480px);box-sizing:border-box';
+const title=document.createElement('p');title.textContent='Invite link — copy and send to your partner';
+const input=document.createElement('input');input.type='text';input.readOnly=true;input.value=link;input.setAttribute('aria-label','Invite link');input.style.cssText='width:100%;box-sizing:border-box;padding:10px;color:#111;background:white;border-radius:6px';
+const status=document.createElement('p');status.textContent='Tap and hold the link to copy it if the Copy button is unavailable.';
+const copy=document.createElement('button');copy.type='button';copy.textContent='Copy link';
+copy.onclick=async()=>{
+try{if(!navigator.clipboard||typeof navigator.clipboard.writeText!=='function')throw new Error('Clipboard unavailable');await navigator.clipboard.writeText(link);status.textContent='Copied! Send the link to your partner.';}
+catch(e){input.focus();input.select();status.textContent='Select and copy the link above, then send it to your partner.';}
+};
+const close=document.createElement('button');close.type='button';close.textContent='Close';close.style.marginLeft='10px';close.onclick=()=>overlay.remove();
+box.append(title,input,status,copy,close);overlay.appendChild(box);document.body.appendChild(overlay);
+input.addEventListener('click',()=>input.select());
 }
-const link=base+'/?room='+room;
-navigator.clipboard.writeText(link).catch(()=>{});
+$('copy').onclick=async()=>{
+if(!room){toast('Join or create a room first.','warn');return;}
+let base=location.origin;
+if(['localhost','127.0.0.1','[::1]','::1'].includes(location.hostname)){
+try{const r=await fetch('/link',{cache:'no-store'});base=r.ok?(await r.text()).trim():'';}catch(e){base='';}
+if(!base){
+const manual=prompt('Public link is not ready. Paste the HTTPS link shown in Termux, or cancel and restart the tunnel:');
+base=(manual||'').trim();
+}
+if(!base){toast('Public link unavailable. Check the Termux tunnel and try again.','warn');return;}
+}
+try{
+const url=new URL(base);
+if(!['https:','http:'].includes(url.protocol))throw new Error('Invalid link');
+url.searchParams.set('room',room);
+const link=url.toString();
 sys('Invite link: '+link);
-prompt('Copied! Send this link to your partner:',link);
+showInvite(link);
+}catch(e){toast('Invalid public link. Check the HTTPS link in Termux.','warn');}
 };
 
 // ---- Audio language selection (movies with several dubs) -----------------
