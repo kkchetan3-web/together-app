@@ -10,7 +10,7 @@ test('tunnel publishes only after registration and replaces links after exit', {
  fs.copyFileSync(path.join(__dirname,'../start.sh'),path.join(dir,'start.sh'));
  const script=(name,s)=>{const p=path.join(bin,name);fs.writeFileSync(p,'#!/bin/bash\n'+s+'\n',{mode:0o755})};
  script('pkill','exit 0');
- script('node','if [ "$1" = "-e" ]; then exit 0; fi\nexec sleep 60');
+ script('node','if [ "$1" = "-e" ] || [[ "$1" == */lib/tunnel-check.js ]]; then exit 0; fi\nexec sleep 60');
  script('cloudflared',`n=0; [ -f count ] && n=$(cat count); n=$((n+1)); echo "$n" > count
 echo "https://tunnel-$n.trycloudflare.com"
 sleep 2

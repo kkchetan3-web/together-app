@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v67 : public invite links for local and LAN access -->
+<!-- together-ui v68 : share only verified public tunnel links -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1554,11 +1554,7 @@ if(!room){toast('Join or create a room first.','warn');return;}
 let base=location.origin;
 if(isLocalInviteHost(location.hostname)){
 try{const r=await fetch('/link',{cache:'no-store'});base=r.ok?(await r.text()).trim():'';}catch(e){base='';}
-if(!base){
-const manual=prompt('Public link is not ready. Paste the HTTPS link shown in Termux, or cancel and restart the tunnel:');
-base=(manual||'').trim();
-}
-if(!base){toast('Public link unavailable. Check the Termux tunnel and try again.','warn');return;}
+if(!base){toast('Public link unavailable or not verified yet. Check Termux and try again.','warn');return;}
 }
 try{
 const url=new URL(base);

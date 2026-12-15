@@ -79,18 +79,37 @@ if command -v cloudflared >/dev/null 2>&1; then
       echo "$CHILD" > tunnel.pid
       echo "Starting public tunnel, please wait..."
       LINK=""
+      FAILS=0
+      WARNED=0
       while kill -0 "$CHILD" 2>/dev/null; do
-        if [ -z "$LINK" ]; then
-          CANDIDATE=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | head -1)
-          # A hostname printed before registration is not yet a usable tunnel.
-          if [ -n "$CANDIDATE" ] && grep -qi 'Registered tunnel connection' tunnel.log; then
-            LINK="$CANDIDATE"
-            printf '%s\n' "$LINK" > link.txt.tmp && mv link.txt.tmp link.txt
-            echo "PUBLIC LINK: $LINK"
-            echo "Use a fresh Invite link; links from earlier tunnels no longer work."
+        CANDIDATE=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | head -1)
+        if [ -n "$CANDIDATE" ] && grep -qi 'Registered tunnel connection' tunnel.log; then
+          # Check the actual public HTTPS route, not just cloudflared's registration.
+          if node "$APP_DIR/lib/tunnel-check.js" "$CANDIDATE" > /dev/null 2> tunnel-check.log && kill -0 "$CHILD" 2>/dev/null; then
+            FAILS=0
+            WARNED=0
+            if [ -z "$LINK" ]; then
+              LINK="$CANDIDATE"
+              printf '%s\n' "$LINK" > link.txt.tmp && mv link.txt.tmp link.txt
+              echo "PUBLIC LINK (verified from this phone): $LINK"
+              echo "Use a fresh Invite link; links from earlier tunnels no longer work."
+            fi
+          else
+            FAILS=$((FAILS + 1))
+            if [ -z "$LINK" ] && [ "$WARNED" -eq 0 ]; then
+              echo "WARNING: Tunnel registered but public DNS/HTTPS is not ready. Retrying; see tunnel-check.log."
+              WARNED=1
+            fi
+            if [ -n "$LINK" ] && [ "$FAILS" -ge 3 ]; then
+              rm -f link.txt
+              LINK=""
+              echo "WARNING: Public link failed repeated checks and was withdrawn. Retrying; see tunnel-check.log."
+            fi
           fi
+          sleep 5
+        else
+          sleep 2
         fi
-        sleep 2
       done
       wait "$CHILD" 2>/dev/null || true
       CHILD=""

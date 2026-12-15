@@ -29,6 +29,7 @@ done
 echo "==> Copying new code (preserving turn.txt, media, uploads)..."
 cp "$SRC/server.js" "$APP/server.js"
 cp "$SRC/lib/convert.js" "$APP/lib/convert.js"
+cp "$SRC/lib/tunnel-check.js" "$APP/lib/tunnel-check.js"
 cp "$SRC/public/index.html" "$APP/public/index.html"
 cp "$SRC/public/lavender.css" "$APP/public/lavender.css"
 cp "$SRC/package.json" "$APP/package.json"
