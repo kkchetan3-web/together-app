@@ -24,8 +24,11 @@ rm -f link.txt tunnel.log
 
 NODE_PID=""
 TUNNEL_PID=""
+MONITOR_PID=""
 cleanup() {
-  [ -n "$TUNNEL_PID" ] && kill "$TUNNEL_PID" 2>/dev/null || true
+  [ -n "$MONITOR_PID" ] && kill "$MONITOR_PID" 2>/dev/null || true
+  stop_pid_file tunnel.pid
+  rm -f link.txt
   [ -n "$NODE_PID" ] && kill "$NODE_PID" 2>/dev/null || true
   rm -f server.pid tunnel.pid
 }
@@ -63,30 +66,41 @@ echo "   http://127.0.0.1:${PORT}"
 echo "==========================================="
 
 if command -v cloudflared >/dev/null 2>&1; then
-  # http2 (TCP 443) is more reliable than QUIC on mobile/hotspot networks.
-  cloudflared tunnel --protocol http2 --edge-ip-version 4 --no-autoupdate --url "http://localhost:${PORT}" > tunnel.log 2>&1 &
-  TUNNEL_PID=$!
-  echo "$TUNNEL_PID" > tunnel.pid
-  echo "Starting public link, please wait..."
-  LINK=""
-  for i in $(seq 1 45); do
-    LINK=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | head -1)
-    [ -n "$LINK" ] && break
-    if ! kill -0 "$TUNNEL_PID" 2>/dev/null; then break; fi
-    sleep 1
-  done
-  if [ -n "$LINK" ]; then
-    echo "$LINK" > link.txt
-    echo ""
-    echo "PUBLIC LINK:"
-    echo "   $LINK"
-  else
-    echo ""
-    echo "WARNING: Public tunnel is not ready. The local website above still works."
-    echo "Check tunnel.log later, or restart when internet is stable."
-  fi
+  # Keep watching after startup too: quick tunnels can start late or exit later.
+  # A newly created quick tunnel gets a NEW address; old invitations expire.
+  (
+    CHILD=""
+    trap '[ -n "$CHILD" ] && kill "$CHILD" 2>/dev/null; rm -f link.txt tunnel.pid; exit 0' TERM INT EXIT
+    while :; do
+      rm -f link.txt
+      : > tunnel.log
+      cloudflared tunnel --protocol http2 --edge-ip-version 4 --no-autoupdate --url "http://localhost:${PORT}" >> tunnel.log 2>&1 &
+      CHILD=$!
+      echo "$CHILD" > tunnel.pid
+      echo "Starting public tunnel, please wait..."
+      LINK=""
+      while kill -0 "$CHILD" 2>/dev/null; do
+        if [ -z "$LINK" ]; then
+          CANDIDATE=$(grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' tunnel.log 2>/dev/null | head -1)
+          # A hostname printed before registration is not yet a usable tunnel.
+          if [ -n "$CANDIDATE" ] && grep -qi 'Registered tunnel connection' tunnel.log; then
+            LINK="$CANDIDATE"
+            printf '%s\n' "$LINK" > link.txt.tmp && mv link.txt.tmp link.txt
+            echo "PUBLIC LINK: $LINK"
+            echo "Use a fresh Invite link; links from earlier tunnels no longer work."
+          fi
+        fi
+        sleep 2
+      done
+      wait "$CHILD" 2>/dev/null || true
+      CHILD=""
+      rm -f link.txt tunnel.pid
+      echo "WARNING: Public tunnel stopped. Retrying in 5 seconds; previous invite links no longer work."
+      sleep 5
+    done
+  ) &
+  MONITOR_PID=$!
 else
-  echo ""
   echo "WARNING: cloudflared is not installed. The local website above still works."
 fi
 

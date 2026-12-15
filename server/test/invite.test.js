@@ -30,3 +30,9 @@ test('successful clipboard copy and room query',async()=>{
 test('missing tunnel reports the issue rather than creating a localhost invite',async()=>{
  const t=setup({failFetch:true});await t.button.onclick();assert.equal(t.elements.some(e=>e.tag==='input'),false);assert.match(t.notices[0],/Public link unavailable/);
 });
+test('LAN origin uses public tunnel rather than an unreachable private address',async()=>{
+ const t=setup({origin:'http://192.168.1.12:3000'});await t.button.onclick();assert.equal(t.elements.find(e=>e.tag==='input').value,'https://example.trycloudflare.com/?room=AB12CD');
+});
+test('private address supplied as a public link is rejected',async()=>{
+ const t=setup({origin:'http://10.0.0.4:3000',link:'http://192.168.1.12:3000'});await t.button.onclick();assert.equal(t.elements.some(e=>e.tag==='input'),false);assert.match(t.notices[0],/Invalid public link/);
+});

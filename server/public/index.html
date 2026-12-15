@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <title>Together</title>
-<!-- together-ui v66 : reliable invite dialog and clipboard fallback -->
+<!-- together-ui v67 : public invite links for local and LAN access -->
 <meta name="color-scheme" content="dark light">
 <script>
 // Apply saved theme before first paint to avoid a flash of the wrong theme.
@@ -1541,10 +1541,18 @@ const close=document.createElement('button');close.type='button';close.textConte
 box.append(title,input,status,copy,close);overlay.appendChild(box);document.body.appendChild(overlay);
 input.addEventListener('click',()=>input.select());
 }
+function isLocalInviteHost(host){
+const h=String(host||'').toLowerCase().replace(/^\[|\]$/g,'');
+if(h==='localhost'||h==='::1'||h.endsWith('.local')||h.endsWith('.localhost'))return true;
+if(h.includes(':'))return /^(fc|fd|fe8|fe9|fea|feb)/.test(h);
+const a=h.split('.').map(Number);
+return a.length===4&&a.every(n=>Number.isInteger(n)&&n>=0&&n<=255)&&
+(a[0]===10||a[0]===127||a[0]===0||a[0]===192&&a[1]===168||a[0]===172&&a[1]>=16&&a[1]<=31||a[0]===169&&a[1]===254||a[0]===100&&a[1]>=64&&a[1]<=127);
+}
 $('copy').onclick=async()=>{
 if(!room){toast('Join or create a room first.','warn');return;}
 let base=location.origin;
-if(['localhost','127.0.0.1','[::1]','::1'].includes(location.hostname)){
+if(isLocalInviteHost(location.hostname)){
 try{const r=await fetch('/link',{cache:'no-store'});base=r.ok?(await r.text()).trim():'';}catch(e){base='';}
 if(!base){
 const manual=prompt('Public link is not ready. Paste the HTTPS link shown in Termux, or cancel and restart the tunnel:');
@@ -1554,7 +1562,7 @@ if(!base){toast('Public link unavailable. Check the Termux tunnel and try again.
 }
 try{
 const url=new URL(base);
-if(!['https:','http:'].includes(url.protocol))throw new Error('Invalid link');
+if(!['https:','http:'].includes(url.protocol)||isLocalInviteHost(url.hostname))throw new Error('Invalid public link');
 url.searchParams.set('room',room);
 const link=url.toString();
 sys('Invite link: '+link);

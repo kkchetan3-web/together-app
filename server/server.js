@@ -107,6 +107,7 @@ app.use(express.static(path.join(ROOT, 'public')));
 app.use('/media', express.static(mediaDir));
 
 app.get('/link', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     try { res.type('text').send(fs.readFileSync(path.join(ROOT, 'link.txt'), 'utf8').trim()); }
     catch { res.type('text').send(''); }
 });
